@@ -4,6 +4,7 @@ import crypto from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { fileURLToPath } from "url";
 import pino from "pino";
 import QRCode from "qrcode";
 import makeWASocket, {
@@ -13,11 +14,15 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 
 const app = express();
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PUBLIC_DIR = path.resolve(__dirname, "../public");
 const AUTH_ROOT = path.join(os.tmpdir(), "wa-sessions");
 fs.mkdirSync(AUTH_ROOT, { recursive: true });
 
 app.use(cors());
 app.use(express.json({ limit: "256kb" }));
+app.use(express.static(PUBLIC_DIR));
 app.use('/', express.static(path.join(__dirname, '../public')));
 
 const logger = pino({ level: "silent" });
@@ -376,8 +381,8 @@ app.get("/session/:sessionId", (req, res) => {
   });
 });
 
-app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, '../public/index.html'));
+app.get("/", (req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, "index.html"));
 });
 
 export default app;
