@@ -13,26 +13,36 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
 } from "@whiskeysockets/baileys";
 
-const app = express();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PUBLIC_DIR = path.resolve(__dirname, "../public");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
 const AUTH_ROOT = path.join(os.tmpdir(), "wa-sessions");
 fs.mkdirSync(AUTH_ROOT, { recursive: true });
 
 app.use(cors());
 app.use(express.json({ limit: "256kb" }));
-app.use(express.static(PUBLIC_DIR));
-app.use('/', express.static(path.join(__dirname, '../public')));
+
+// Sajikan folder public hanya jika benar-benar ada (aman di Vercel & lokal)
+const candidatePublicDirs = [
+  path.resolve(__dirname, "public"),
+  path.resolve(__dirname, "../public"),
+];
+for (const dir of candidatePublicDirs) {
+  if (fs.existsSync(dir)) {
+    app.use(express.static(dir));
+    break;
+  }
+}
 
 const logger = pino({ level: "silent" });
 
-// Penyimpanan sesi di memori (bisa dipindah ke MongoDB/Redis untuk produksi)
-// sessionId -> { sessionId, apiKey, phoneNumber, sock, status, createdAt, expiresAt, qrDataUrl }
+// Penyimpanan sesi di memori
 const sessionsById = new Map();
 const sessionsByApiKey = new Map();
 
-// Rate limiter per IP (10 req / menit, selaras dengan frontend)
+// Rate limiter per IP (10 req / menit)
 function createRateLimiter({ windowMs = 60_000, max = 10 }) {
   const hits = new Map();
   return (req, res, next) => {
@@ -117,7 +127,7 @@ async function createWhatsAppSession({ sessionId, phoneNumber = null, onQr = nul
 
     if (connection === "open") {
       current.status = "connected";
-      current.expiresAt = null; // aktif setelah tertaut
+      current.expiresAt = null;
     } else if (connection === "close") {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
@@ -129,7 +139,6 @@ async function createWhatsAppSession({ sessionId, phoneNumber = null, onQr = nul
     }
   });
 
-  // Jika menggunakan mode pairing code nomor HP
   let pairingCode = null;
   if (phoneNumber && !sock.authState.creds.registered) {
     await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -140,7 +149,6 @@ async function createWhatsAppSession({ sessionId, phoneNumber = null, onQr = nul
   return { sock, pairingCode };
 }
 
-// Parse URL channel WhatsApp: https://whatsapp.com/channel/<inviteCode>/<messageId>
 function parseChannelLink(link) {
   let url;
   try {
@@ -160,7 +168,6 @@ function parseChannelLink(link) {
 
   const target = parts[1];
   const messageId = parts[2];
-
   if (!/^\d+$/.test(messageId)) return null;
 
   const newsletterJid = target.endsWith("@newsletter")
@@ -368,7 +375,7 @@ app.post("/react", apiLimiter, async (req, res) => {
   }
 });
 
-// Endpoint opsional untuk mengecek status sesi
+// ---------- 4. GET /session/:sessionId ----------
 app.get("/session/:sessionId", (req, res) => {
   const sess = sessionsById.get(req.params.sessionId);
   if (!sess) {
@@ -381,8 +388,11 @@ app.get("/session/:sessionId", (req, res) => {
   });
 });
 
-app.get("/", (req, res) => {
-  res.sendFile(path.join(PUBLIC_DIR, "index.html"));
-});
+// Jalankan app.listen hanya jika dijalankan langsung (bukan saat di-import oleh Vercel)
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`WA Reaction API berjalan di http://localhost:${PORT}`);
+  });
+}
 
 export default app;
