@@ -687,7 +687,6 @@
   <script>
     let currentSessionId = null;
     let currentApiKey = null;
-    let sessionPollTimer = null;
 
     const infoToggle = document.getElementById("infoToggle");
     const infoPanel = document.getElementById("infoPanel");
@@ -731,6 +730,7 @@
       infoPanel.classList.toggle("show");
     });
 
+    // ---------- switch tab: nomor HP (pairing code) vs QR ----------
     function switchTab(tab) {
       const isPhone = tab === "phone";
       tabPhoneBtn.classList.toggle("active", isPhone);
@@ -744,3 +744,285 @@
     function escapeForShellSingleQuotes(str) {
       return String(str).replace(/'/g, `'\\''`);
     }
+
+    function normalizeEmojiString(raw) {
+      // Backend menerima STRING (pisah koma untuk banyak emoji), bukan array.
+      return raw
+        .split(",")
+        .map((e) => e.trim())
+        .filter(Boolean)
+        .join(",");
+    }
+
+    function updateCurlExample() {
+      const apiKey = reactApiKeyInput.value.trim() || currentApiKey || "<API_KEY_DARI_PAIRING>";
+      const link = linkInput.value.trim() || "https://whatsapp.com/channel/xxxx/123";
+      const emojiRaw = emojiInput.value.trim() || "😘";
+      const origin = window.location.origin;
+
+      const emojiValue = JSON.stringify(normalizeEmojiString(emojiRaw));
+      const body = `{"link": "${escapeForShellSingleQuotes(link)}", "emoji": ${emojiValue}}`;
+      const originText =
+        origin && origin !== "null" ? origin : "https://domain-kamu.com";
+
+      curlText.textContent =
+`curl -X POST ${originText}/react \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${apiKey}" \\
+  -d '${body}'`;
+    }
+
+    function setStatus(el, text, type) {
+      el.textContent = text;
+      el.className = "status show " + type;
+    }
+
+    function showToast(msg) {
+      toast.textContent = msg;
+      toast.classList.add("show");
+      setTimeout(() => toast.classList.remove("show"), 1400);
+    }
+
+    async function copyText(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast("Disalin");
+      } catch {
+        showToast("Gagal menyalin");
+      }
+    }
+
+    // ---------- rate limit sisi client (lapisan tambahan, bukan pengganti
+    // rate limit server di functions/react.js & backend asli) ----------
+    function createClientRateLimiter({ cooldownMs, maxInWindow, windowMs }) {
+      let lastAt = 0;
+      let hits = [];
+      return function check() {
+        const now = Date.now();
+        if (now - lastAt < cooldownMs) {
+          const waitSec = Math.ceil((cooldownMs - (now - lastAt)) / 1000);
+          return { allowed: false, reason: `Tunggu ${waitSec} detik lagi sebelum mencoba lagi.` };
+        }
+        hits = hits.filter((t) => now - t < windowMs);
+        if (hits.length >= maxInWindow) {
+          const waitSec = Math.ceil((windowMs - (now - hits[0])) / 1000);
+          return { allowed: false, reason: `Terlalu banyak percobaan. Coba lagi dalam ${waitSec} detik.` };
+        }
+        lastAt = now;
+        hits.push(now);
+        return { allowed: true };
+      };
+    }
+
+    // Pairing: jeda 4 detik antar klik, maksimal 10x per menit
+    // (selaras dengan limit server 10x/menit).
+    const pairRateCheck = createClientRateLimiter({
+      cooldownMs: 4000,
+      maxInWindow: 10,
+      windowMs: 60 * 1000,
+    });
+
+    // Reaction: jeda 4 detik antar klik, maksimal 10x per menit
+    // (selaras dengan limit server 10x/menit).
+    const reactRateCheck = createClientRateLimiter({
+      cooldownMs: 4000,
+      maxInWindow: 10,
+      windowMs: 60 * 1000,
+    });
+
+    pairBtn.addEventListener("click", async () => {
+      const phoneNumber = phoneInput.value.trim();
+
+      if (!/^[1-9][0-9]{7,14}$/.test(phoneNumber)) {
+        setStatus(pairStatus, "Masukkan nomor HP yang valid, contoh: 6281234567890 (tanpa + atau spasi).", "err");
+        return;
+      }
+
+      const rate = pairRateCheck();
+      if (!rate.allowed) {
+        setStatus(pairStatus, rate.reason, "err");
+        return;
+      }
+
+      pairBtn.disabled = true;
+      pairBtn.textContent = "Membuat sesi...";
+      setStatus(pairStatus, "Menghubungi server...", "pending");
+      resultBox.classList.remove("show");
+
+      try {
+        const res = await fetch("/pair", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ phoneNumber }),
+        });
+        const data = await res.json();
+
+        if (!data.ok) {
+          setStatus(pairStatus, data.message || "Gagal membuat sesi.", "err");
+          return;
+        }
+
+        currentSessionId = data.sessionId;
+        currentApiKey = data.apiKey;
+        sessionIdText.textContent = data.sessionId;
+        apiKeyText.textContent = data.apiKey;
+        pairingCodeText.textContent = data.pairingCode || "----";
+        reactApiKeyInput.value = data.apiKey;
+        resultBox.classList.add("show");
+        setStatus(pairStatus, data.message || "Sesi dibuat. Masukkan pairing code dalam 2 menit.", "ok");
+        updateCurlExample();
+      } catch (err) {
+        setStatus(pairStatus, "Tidak bisa terhubung ke server.", "err");
+      } finally {
+        pairBtn.disabled = false;
+        pairBtn.textContent = "🔗 Buat Sesi Pairing";
+      }
+    });
+
+    copyKeyBtn.addEventListener("click", () => copyText(apiKeyText.textContent));
+    copySessionBtn.addEventListener("click", () => copyText(sessionIdText.textContent));
+    copyCurlBtn.addEventListener("click", () => copyText(curlText.textContent));
+    copyQrKeyBtn.addEventListener("click", () => copyText(qrApiKeyText.textContent));
+    copyQrSessionBtn.addEventListener("click", () => copyText(qrSessionIdText.textContent));
+
+    // QR: jeda 4 detik antar klik, maksimal 10x per menit
+    // (selaras dengan limit server 10x/menit, sama seperti pairing nomor HP).
+    const qrRateCheck = createClientRateLimiter({
+      cooldownMs: 4000,
+      maxInWindow: 10,
+      windowMs: 60 * 1000,
+    });
+
+    let qrCountdownInterval = null;
+
+    function stopQrCountdown() {
+      if (qrCountdownInterval) {
+        clearInterval(qrCountdownInterval);
+        qrCountdownInterval = null;
+      }
+    }
+
+    function startQrCountdown(seconds) {
+      stopQrCountdown();
+      qrImage.classList.remove("expired");
+      qrTimer.classList.remove("expired");
+      let remaining = seconds;
+
+      const render = () => {
+        const m = String(Math.floor(remaining / 60)).padStart(2, "0");
+        const s = String(remaining % 60).padStart(2, "0");
+        qrTimer.textContent = `Berlaku ${m}:${s}`;
+      };
+      render();
+
+      qrCountdownInterval = setInterval(() => {
+        remaining--;
+        if (remaining <= 0) {
+          stopQrCountdown();
+          qrTimer.textContent = "QR kadaluarsa — klik tombol lagi untuk buat QR baru";
+          qrTimer.classList.add("expired");
+          qrImage.classList.add("expired");
+          return;
+        }
+        render();
+      }, 1000);
+    }
+
+    qrBtn.addEventListener("click", async () => {
+      const rate = qrRateCheck();
+      if (!rate.allowed) {
+        setStatus(qrStatus, rate.reason, "err");
+        return;
+      }
+
+      qrBtn.disabled = true;
+      qrBtn.textContent = "Membuat sesi...";
+      setStatus(qrStatus, "Menghubungi server...", "pending");
+      qrResultBox.classList.remove("show");
+      stopQrCountdown();
+
+      try {
+        const res = await fetch("/qr", { method: "POST" });
+        const data = await res.json();
+
+        if (!data.ok) {
+          setStatus(qrStatus, data.message || "Gagal membuat sesi QR.", "err");
+          return;
+        }
+
+        currentSessionId = data.sessionId;
+        currentApiKey = data.apiKey;
+        qrSessionIdText.textContent = data.sessionId;
+        qrApiKeyText.textContent = data.apiKey;
+        qrImage.src = data.qrUrl;
+        reactApiKeyInput.value = data.apiKey;
+        qrResultBox.classList.add("show");
+        setStatus(qrStatus, data.message || "QR dibuat. Scan dalam 2 menit.", "ok");
+        startQrCountdown(120);
+        updateCurlExample();
+      } catch (err) {
+        setStatus(qrStatus, "Tidak bisa terhubung ke server.", "err");
+      } finally {
+        qrBtn.disabled = false;
+        qrBtn.textContent = "🔳 Buat & Tampilkan QR";
+      }
+    });
+
+    linkInput.addEventListener("input", updateCurlExample);
+    emojiInput.addEventListener("input", updateCurlExample);
+    reactApiKeyInput.addEventListener("input", updateCurlExample);
+    updateCurlExample();
+
+    reactBtn.addEventListener("click", async () => {
+      const link = linkInput.value.trim();
+      const emojiRaw = emojiInput.value.trim();
+      const apiKey = reactApiKeyInput.value.trim() || currentApiKey;
+
+      if (!apiKey) {
+        setStatus(reactStatus, "Buat sesi pairing dulu, atau isi API Key secara manual.", "err");
+        return;
+      }
+      if (!link || !emojiRaw) {
+        setStatus(reactStatus, "Isi link dan emoji terlebih dahulu.", "err");
+        return;
+      }
+
+      const rate = reactRateCheck();
+      if (!rate.allowed) {
+        setStatus(reactStatus, rate.reason, "err");
+        return;
+      }
+
+      const emoji = normalizeEmojiString(emojiRaw);
+
+      reactBtn.disabled = true;
+      reactBtn.textContent = "Mengirim...";
+      setStatus(reactStatus, "Mengirim reaction...", "pending");
+
+      try {
+        const res = await fetch("/react", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({ link, emoji }),
+        });
+        const data = await res.json();
+
+        if (!data.ok) {
+          setStatus(reactStatus, data.message || "Gagal mengirim reaction.", "err");
+          return;
+        }
+
+        setStatus(reactStatus, data.message || "Task berhasil dikirim.", "ok");
+      } catch (err) {
+        setStatus(reactStatus, "Tidak bisa terhubung ke server.", "err");
+      } finally {
+        reactBtn.disabled = false;
+        reactBtn.textContent = "🚀 Kirim Reaction";
+      }
+    });
+  </script> 
+ </body>
+</html>
