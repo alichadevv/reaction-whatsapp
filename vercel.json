@@ -1,0 +1,9 @@
+{
+  "rewrites": [
+    { "source": "/pair", "destination": "/api/server.js" },
+    { "source": "/qr", "destination": "/api/server.js" },
+    { "source": "/react", "destination": "/api/server.js" },
+    { "source": "/session/:sessionId", "destination": "/api/server.js" },
+    { "source": "/(.*)", "destination": "/public/index.html" }
+  ]
+}
