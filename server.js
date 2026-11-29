@@ -18,6 +18,7 @@ fs.mkdirSync(AUTH_ROOT, { recursive: true });
 
 app.use(cors());
 app.use(express.json({ limit: "256kb" }));
+app.use('/', express.static(path.join(__dirname, '../public')));
 
 const logger = pino({ level: "silent" });
 
@@ -373,6 +374,10 @@ app.get("/session/:sessionId", (req, res) => {
     sessionId: sess.sessionId,
     status: sess.status,
   });
+});
+
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, '../public/index.html'));
 });
 
 export default app;
