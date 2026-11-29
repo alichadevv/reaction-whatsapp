@@ -4,7 +4,6 @@ import crypto from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { fileURLToPath } from "url";
 import pino from "pino";
 import QRCode from "qrcode";
 import makeWASocket, {
@@ -13,36 +12,17 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
 } from "@whiskeysockets/baileys";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
 const app = express();
-const PORT = process.env.PORT || 3000;
 const AUTH_ROOT = path.join(os.tmpdir(), "wa-sessions");
 fs.mkdirSync(AUTH_ROOT, { recursive: true });
 
 app.use(cors());
 app.use(express.json({ limit: "256kb" }));
 
-// Sajikan folder public hanya jika benar-benar ada (aman di Vercel & lokal)
-const candidatePublicDirs = [
-  path.resolve(__dirname, "public"),
-  path.resolve(__dirname, "../public"),
-];
-for (const dir of candidatePublicDirs) {
-  if (fs.existsSync(dir)) {
-    app.use(express.static(dir));
-    break;
-  }
-}
-
 const logger = pino({ level: "silent" });
-
-// Penyimpanan sesi di memori
 const sessionsById = new Map();
 const sessionsByApiKey = new Map();
 
-// Rate limiter per IP (10 req / menit)
 function createRateLimiter({ windowMs = 60_000, max = 10 }) {
   const hits = new Map();
   return (req, res, next) => {
@@ -85,8 +65,7 @@ function cleanupSession(sessionId, removeFiles = true) {
   sessionsByApiKey.delete(sess.apiKey);
 
   if (removeFiles) {
-    const dir = path.join(AUTH_ROOT, sessionId);
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(path.join(AUTH_ROOT, sessionId), { recursive: true, force: true });
   }
 }
 
@@ -130,8 +109,7 @@ async function createWhatsAppSession({ sessionId, phoneNumber = null, onQr = nul
       current.expiresAt = null;
     } else if (connection === "close") {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const loggedOut = statusCode === DisconnectReason.loggedOut;
-      if (loggedOut) {
+      if (statusCode === DisconnectReason.loggedOut) {
         cleanupSession(sessionId, true);
       } else {
         current.status = "disconnected";
@@ -165,19 +143,15 @@ function parseChannelLink(link) {
 
   const parts = url.pathname.split("/").filter(Boolean);
   if (parts[0] !== "channel" || !parts[1] || !parts[2]) return null;
+  if (!/^\d+$/.test(parts[2])) return null;
 
-  const target = parts[1];
-  const messageId = parts[2];
-  if (!/^\d+$/.test(messageId)) return null;
+  const newsletterJid = parts[1].endsWith("@newsletter")
+    ? parts[1]
+    : `${parts[1]}@newsletter`;
 
-  const newsletterJid = target.endsWith("@newsletter")
-    ? target
-    : `${target}@newsletter`;
-
-  return { newsletterJid, messageId };
+  return { newsletterJid, messageId: parts[2] };
 }
 
-// ---------- 1. POST /pair ----------
 app.post("/pair", apiLimiter, async (req, res) => {
   try {
     const phoneNumber = String(req.body?.phoneNumber || "").trim();
@@ -190,8 +164,6 @@ app.post("/pair", apiLimiter, async (req, res) => {
 
     const sessionId = generateId("pair");
     const apiKey = generateApiKey();
-    const expiresAt = Date.now() + 120_000;
-
     const record = {
       sessionId,
       apiKey,
@@ -199,24 +171,17 @@ app.post("/pair", apiLimiter, async (req, res) => {
       sock: null,
       status: "pairing",
       createdAt: Date.now(),
-      expiresAt,
+      expiresAt: Date.now() + 120_000,
       qrDataUrl: null,
     };
 
     sessionsById.set(sessionId, record);
     sessionsByApiKey.set(apiKey, record);
 
-    const { pairingCode } = await createWhatsAppSession({
-      sessionId,
-      phoneNumber,
-    });
-
+    const { pairingCode } = await createWhatsAppSession({ sessionId, phoneNumber });
     if (!pairingCode) {
       cleanupSession(sessionId, true);
-      return res.status(500).json({
-        ok: false,
-        message: "Gagal menghasilkan pairing code dari WhatsApp.",
-      });
+      return res.status(500).json({ ok: false, message: "Gagal membuat pairing code." });
     }
 
     return res.json({
@@ -227,20 +192,14 @@ app.post("/pair", apiLimiter, async (req, res) => {
       message: "Sesi dibuat. Masukkan pairing code di WhatsApp dalam 2 menit.",
     });
   } catch (err) {
-    return res.status(500).json({
-      ok: false,
-      message: err?.message || "Terjadi kesalahan saat membuat sesi pairing.",
-    });
+    return res.status(500).json({ ok: false, message: err?.message || "Error saat pairing." });
   }
 });
 
-// ---------- 2. POST /qr ----------
 app.post("/qr", apiLimiter, async (req, res) => {
   try {
     const sessionId = generateId("qr");
     const apiKey = generateApiKey();
-    const expiresAt = Date.now() + 120_000;
-
     const record = {
       sessionId,
       apiKey,
@@ -248,7 +207,7 @@ app.post("/qr", apiLimiter, async (req, res) => {
       sock: null,
       status: "qr_pending",
       createdAt: Date.now(),
-      expiresAt,
+      expiresAt: Date.now() + 120_000,
       qrDataUrl: null,
     };
 
@@ -256,19 +215,13 @@ app.post("/qr", apiLimiter, async (req, res) => {
     sessionsByApiKey.set(apiKey, record);
 
     const qrUrl = await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error("Timeout menunggu QR dari server WhatsApp."));
-      }, 20_000);
-
+      const timeout = setTimeout(() => reject(new Error("Timeout menunggu QR.")), 20_000);
       createWhatsAppSession({
         sessionId,
         onQr: (dataUrl, qrErr) => {
           clearTimeout(timeout);
-          if (qrErr || !dataUrl) {
-            reject(qrErr || new Error("Gagal membuat gambar QR."));
-          } else {
-            resolve(dataUrl);
-          }
+          if (qrErr || !dataUrl) reject(qrErr || new Error("Gagal membuat QR."));
+          else resolve(dataUrl);
         },
       }).catch((err) => {
         clearTimeout(timeout);
@@ -284,50 +237,34 @@ app.post("/qr", apiLimiter, async (req, res) => {
       message: "QR dibuat. Scan menggunakan WhatsApp dalam 2 menit.",
     });
   } catch (err) {
-    return res.status(500).json({
-      ok: false,
-      message: err?.message || "Gagal membuat sesi QR.",
-    });
+    return res.status(500).json({ ok: false, message: err?.message || "Error saat membuat QR." });
   }
 });
 
-// ---------- 3. POST /react ----------
 app.post("/react", apiLimiter, async (req, res) => {
   try {
     const authHeader = req.headers.authorization || "";
-    const match = authHeader.match(/^Bearer\s+(.+)$/i);
-    const apiKey = match?.[1]?.trim();
-
+    const apiKey = authHeader.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
     if (!apiKey) {
-      return res.status(401).json({
-        ok: false,
-        message: "Header Authorization Bearer API Key wajib disertakan.",
-      });
+      return res.status(401).json({ ok: false, message: "API Key wajib disertakan." });
     }
 
     const session = sessionsByApiKey.get(apiKey);
     if (!session) {
-      return res.status(401).json({
-        ok: false,
-        message: "API Key tidak valid atau sesi sudah kedaluwarsa.",
-      });
+      return res.status(401).json({ ok: false, message: "API Key tidak valid atau sesi habis." });
     }
 
     if (session.status !== "connected" || !session.sock) {
       return res.status(409).json({
         ok: false,
-        message: "Sesi WhatsApp belum tertaut/aktif. Selesaikan pairing atau scan QR dulu.",
+        message: "Sesi WhatsApp belum tertaut/aktif.",
       });
     }
 
     const link = String(req.body?.link || "").trim();
     const emojiRaw = String(req.body?.emoji || "").trim();
-
     if (!link || !emojiRaw) {
-      return res.status(400).json({
-        ok: false,
-        message: "Field 'link' dan 'emoji' wajib diisi.",
-      });
+      return res.status(400).json({ ok: false, message: "Field 'link' dan 'emoji' wajib diisi." });
     }
 
     const parsed = parseChannelLink(link);
@@ -338,16 +275,9 @@ app.post("/react", apiLimiter, async (req, res) => {
       });
     }
 
-    const emojis = emojiRaw
-      .split(",")
-      .map((e) => e.trim())
-      .filter(Boolean);
-
+    const emojis = emojiRaw.split(",").map((e) => e.trim()).filter(Boolean);
     if (emojis.length === 0) {
-      return res.status(400).json({
-        ok: false,
-        message: "Minimal satu emoji valid diperlukan.",
-      });
+      return res.status(400).json({ ok: false, message: "Minimal satu emoji valid diperlukan." });
     }
 
     for (const emoji of emojis) {
@@ -368,31 +298,16 @@ app.post("/react", apiLimiter, async (req, res) => {
       message: `Reaction (${emojis.join(", ")}) berhasil dikirim ke pesan #${parsed.messageId}.`,
     });
   } catch (err) {
-    return res.status(500).json({
-      ok: false,
-      message: err?.message || "Gagal mengirim reaction ke channel.",
-    });
+    return res.status(500).json({ ok: false, message: err?.message || "Gagal mengirim reaction." });
   }
 });
 
-// ---------- 4. GET /session/:sessionId ----------
 app.get("/session/:sessionId", (req, res) => {
   const sess = sessionsById.get(req.params.sessionId);
   if (!sess) {
     return res.status(404).json({ ok: false, message: "Sesi tidak ditemukan." });
   }
-  return res.json({
-    ok: true,
-    sessionId: sess.sessionId,
-    status: sess.status,
-  });
+  return res.json({ ok: true, sessionId: sess.sessionId, status: sess.status });
 });
-
-// Jalankan app.listen hanya jika dijalankan langsung (bukan saat di-import oleh Vercel)
-if (!process.env.VERCEL) {
-  app.listen(PORT, () => {
-    console.log(`WA Reaction API berjalan di http://localhost:${PORT}`);
-  });
-}
 
 export default app;
