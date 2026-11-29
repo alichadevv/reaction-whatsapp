@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import crypto from "crypto";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import pino from "pino";
 import QRCode from "qrcode";
@@ -12,27 +13,28 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 
 const app = express();
-const PORT = process.env.PORT || 3000;
-const AUTH_ROOT = path.resolve("./sessions");
-const PUBLIC_DIR = path.resolve("./public");
-
+const AUTH_ROOT = path.join(os.tmpdir(), "wa-sessions");
 fs.mkdirSync(AUTH_ROOT, { recursive: true });
-fs.mkdirSync(PUBLIC_DIR, { recursive: true });
 
 app.use(cors());
 app.use(express.json({ limit: "256kb" }));
-app.use(express.static(PUBLIC_DIR));
 
 const logger = pino({ level: "silent" });
 
-// Penyimpanan sesi di memori (bisa dipindah ke MongoDB/SQLite untuk persistensi lintas restart)
+// Penyimpanan sesi di memori (bisa dipindah ke MongoDB/Redis untuk produksi)
+// sessionId -> { sessionId, apiKey, phoneNumber, sock, status, createdAt, expiresAt, qrDataUrl }
 const sessionsById = new Map();
 const sessionsByApiKey = new Map();
 
+// Rate limiter per IP (10 req / menit, selaras dengan frontend)
 function createRateLimiter({ windowMs = 60_000, max = 10 }) {
   const hits = new Map();
   return (req, res, next) => {
-    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const ip =
+      req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
+      req.ip ||
+      req.socket?.remoteAddress ||
+      "unknown";
     const now = Date.now();
     const list = (hits.get(ip) || []).filter((ts) => now - ts < windowMs);
     if (list.length >= max) {
@@ -72,16 +74,6 @@ function cleanupSession(sessionId, removeFiles = true) {
   }
 }
 
-// Auto-bersihkan sesi pairing/QR yang belum tertaut setelah 2 menit
-setInterval(() => {
-  const now = Date.now();
-  for (const [id, sess] of sessionsById.entries()) {
-    if (sess.status !== "connected" && sess.expiresAt && now > sess.expiresAt) {
-      cleanupSession(id, true);
-    }
-  }
-}, 15_000);
-
 async function createWhatsAppSession({ sessionId, phoneNumber = null, onQr = null }) {
   const authDir = path.join(AUTH_ROOT, sessionId);
   fs.mkdirSync(authDir, { recursive: true });
@@ -119,7 +111,7 @@ async function createWhatsAppSession({ sessionId, phoneNumber = null, onQr = nul
 
     if (connection === "open") {
       current.status = "connected";
-      current.expiresAt = null;
+      current.expiresAt = null; // aktif setelah tertaut
     } else if (connection === "close") {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
@@ -131,6 +123,7 @@ async function createWhatsAppSession({ sessionId, phoneNumber = null, onQr = nul
     }
   });
 
+  // Jika menggunakan mode pairing code nomor HP
   let pairingCode = null;
   if (phoneNumber && !sock.authState.creds.registered) {
     await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -141,6 +134,7 @@ async function createWhatsAppSession({ sessionId, phoneNumber = null, onQr = nul
   return { sock, pairingCode };
 }
 
+// Parse URL channel WhatsApp: https://whatsapp.com/channel/<inviteCode>/<messageId>
 function parseChannelLink(link) {
   let url;
   try {
@@ -160,6 +154,7 @@ function parseChannelLink(link) {
 
   const target = parts[1];
   const messageId = parts[2];
+
   if (!/^\d+$/.test(messageId)) return null;
 
   const newsletterJid = target.endsWith("@newsletter")
@@ -367,7 +362,7 @@ app.post("/react", apiLimiter, async (req, res) => {
   }
 });
 
-// ---------- 4. GET /session/:sessionId ----------
+// Endpoint opsional untuk mengecek status sesi
 app.get("/session/:sessionId", (req, res) => {
   const sess = sessionsById.get(req.params.sessionId);
   if (!sess) {
@@ -380,6 +375,4 @@ app.get("/session/:sessionId", (req, res) => {
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`WA Reaction Console & API berjalan di http://localhost:${PORT}`);
-});
+export default app;
